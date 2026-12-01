@@ -22,7 +22,31 @@ let pingTimer = null;
 let reconnectDelayMs = 5000;
 let lastError = null;
 let lastMessageAt = null;
+let authTimeoutTimer = null;
+let lastConnectionAttemptAt = null;
+let lastAuthenticatedAt = null;
+let lastSubscriptionAckAt = null;
+let lastTickAt = null;
+let lastCloseCode = null;
+const firstTickPairs = new Set();
 const quotes = new Map();
+
+function safeDiagnosticText(value) {
+  let text = String(value == null ? '' : value).slice(0, 160);
+  const key = String(process.env.SIFTINGIO_API_KEY || '');
+  if (key) text = text.split(key).join('[redacted]');
+  return text.replace(/([?&]key=)[^&\\s]+/gi, '$1[redacted]');
+}
+function logDiagnostic(event, details = {}) {
+  if (process.env.NODE_ENV === 'test') return;
+  const safeDetails = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (value == null || ['string','number','boolean'].includes(typeof value)) {
+      safeDetails[key] = typeof value === 'string' ? safeDiagnosticText(value) : value;
+    }
+  }
+  console.info('[INDEPENDENT_SOURCE] ' + event + ' ' + JSON.stringify(safeDetails));
+}
 
 function normalisePair(value) {
   const raw = String(value || '').toUpperCase().replace(/\s/g, '');
@@ -156,8 +180,10 @@ function getIndependentQuote(value) {
     return { ok: false, provider: PROVIDER, pair, status: 'NOT_SUBSCRIBED', connected, selectedPair, subscribedPairs: [...activePairs] };
   }
   if (!stored) {
-    const status = !process.env.SIFTINGIO_API_KEY ? 'NOT_CONFIGURED' : connected ? 'WAITING_FOR_FIRST_TICK' : 'CONNECTING';
-    return { ok: false, provider: PROVIDER, pair, status, connected, selectedPair, subscribedPairs: [...activePairs] };
+    const status = !process.env.SIFTINGIO_API_KEY ? 'NOT_CONFIGURED'
+      : authenticated ? 'WAITING_FOR_FIRST_TICK'
+        : connected ? 'AUTHENTICATING' : 'CONNECTING';
+    return { ok: false, provider: PROVIDER, pair, status, connected, authenticated, selectedPair, subscribedPairs: [...activePairs] };
   }
   const ageMs = Date.now() - stored.timestampMs;
   const fresh = Number.isFinite(ageMs) && ageMs >= -1000 && ageMs <= MAX_TICK_AGE_MS;
@@ -192,8 +218,14 @@ function getIndependentSourceStatus() {
     subscriptionLimit: MAX_SUBSCRIPTIONS,
     tickAgeLimitMs: MAX_TICK_AGE_MS,
     lastMessageAt,
-    lastError: lastError ? String(lastError).slice(0, 120) : null,
-    status: !configured ? 'NOT_CONFIGURED' : connected && authenticated ? 'CONNECTED' : 'CONNECTING'
+    lastConnectionAttemptAt,
+    lastAuthenticatedAt,
+    lastSubscriptionAckAt,
+    lastTickAt,
+    lastCloseCode,
+    lastError: lastError ? safeDiagnosticText(lastError) : null,
+    status: !configured ? 'NOT_CONFIGURED'
+      : authenticated ? 'CONNECTED' : connected ? 'AUTHENTICATING' : 'CONNECTING'
   };
 }
 function compareIndependentQuotes(primary, independent, maxDeviationPct = MAX_PRICE_DEVIATION_PCT) {
@@ -210,19 +242,60 @@ function compareIndependentQuotes(primary, independent, maxDeviationPct = MAX_PR
     status: deviationPct <= maxDeviationPct ? 'ALIGNED' : 'PRICE_DIVERGENCE'
   };
 }
+function startPingTimer() {
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = setInterval(() => {
+    if (!authenticated || !safeSend({ op: 'ping' })) {
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  }, 45000);
+  pingTimer.unref?.();
+}
+
 function handleMessage(raw) {
   let message;
   try { message = JSON.parse(Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw)); }
-  catch { lastError = 'invalid_json_frame'; return; }
+  catch {
+    lastError = 'invalid_json_frame';
+    logDiagnostic('invalid_frame');
+    return;
+  }
   lastMessageAt = new Date().toISOString();
+
   if (message.f === 'ack' && message.op === 'auth') {
+    if (authTimeoutTimer) { clearTimeout(authTimeoutTimer); authTimeoutTimer = null; }
     authenticated = true;
     connected = true;
     lastError = null;
+    lastAuthenticatedAt = lastMessageAt;
     reconnectDelayMs = 5000;
-    subscribeCurrentPairs();
+    logDiagnostic('auth_ack', {
+      tier: message.tier || null,
+      maxConnections: Number.isFinite(Number(message.max_conn)) ? Number(message.max_conn) : null,
+      maxSubscriptions: Number.isFinite(Number(message.max_subs)) ? Number(message.max_subs) : null
+    });
+    startPingTimer();
+    if (!subscribeCurrentPairs()) {
+      lastError = 'subscribe_send_failed';
+      logDiagnostic('subscribe_send_failed', { symbols: activePairs.map(symbolFor) });
+    }
     return;
   }
+
+  if (message.f === 'ack' && (message.op === 'subscribe' || message.op === 'unsubscribe')) {
+    if (message.product === 'fx' && message.op === 'subscribe') {
+      lastSubscriptionAckAt = lastMessageAt;
+      logDiagnostic('subscribe_ack', {
+        product: message.product,
+        symbols: Array.isArray(message.symbols) ? message.symbols.map(safeDiagnosticText) : activePairs.map(symbolFor)
+      });
+    }
+    return;
+  }
+
+  if (message.f === 'pong') return;
+
   if (message.f === 'tick' && message.class === 'fx') {
     const pair = pairFor(message.s);
     const bid = Number(message.b), ask = Number(message.a), timestampMs = Number(message.t);
@@ -233,66 +306,105 @@ function handleMessage(raw) {
     const previous = quotes.get(pair);
     if (!previous || timestampMs >= previous.timestampMs) {
       quotes.set(pair, { bid, ask, mid: (bid + ask) / 2, timestampMs });
+      lastTickAt = new Date(timestampMs).toISOString();
+      if (!firstTickPairs.has(pair)) {
+        firstTickPairs.add(pair);
+        logDiagnostic('first_tick', { pair, ageMs: Math.max(0, age) });
+      }
     }
     return;
   }
+
   if (message.f === 'error') {
-    lastError = String(message.code || 'provider_stream_error');
-    if (message.code === 'auth_failed' || message.code === 'auth_required') {
+    const code = safeDiagnosticText(message.code || 'provider_stream_error');
+    lastError = code;
+    logDiagnostic('provider_error', { code, product: message.product || null, op: message.op || null });
+    if (code === 'auth_failed' || code === 'auth_required' || code === 'auth_timeout') {
       authenticated = false;
       connected = false;
+      if (authTimeoutTimer) { clearTimeout(authTimeoutTimer); authTimeoutTimer = null; }
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try { socket.close(4001, code); } catch { /* close event handles reconnect */ }
+      }
     }
   }
 }
+
 function scheduleReconnect() {
   if (!process.env.SIFTINGIO_API_KEY || reconnectTimer) return;
   const delay = reconnectDelayMs;
   reconnectDelayMs = Math.min(60000, reconnectDelayMs * 2);
+  logDiagnostic('reconnect_scheduled', { delayMs: delay, lastError });
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
   }, delay);
   reconnectTimer.unref?.();
 }
+
 function connect() {
   if (!process.env.SIFTINGIO_API_KEY || socket || !started) return;
+  lastConnectionAttemptAt = new Date().toISOString();
+  logDiagnostic('connect_attempt', { endpoint: 'wss://stream.sifting.io/ws/v1', selectedPair, symbols: activePairs.map(symbolFor) });
   try {
     socket = new WebSocket(WS_URL + '?key=' + encodeURIComponent(process.env.SIFTINGIO_API_KEY), {
       handshakeTimeout: 10000,
       perMessageDeflate: false
     });
+    const currentSocket = socket;
     socket.on('open', () => {
       connected = true;
+      authenticated = false;
       lastError = null;
+      logDiagnostic('transport_open_waiting_for_auth_ack');
+      if (authTimeoutTimer) clearTimeout(authTimeoutTimer);
+      authTimeoutTimer = setTimeout(() => {
+        if (socket === currentSocket && !authenticated) {
+          lastError = 'auth_ack_timeout';
+          logDiagnostic('auth_ack_timeout', { timeoutMs: 6500 });
+          try { currentSocket.close(4001, 'auth_ack_timeout'); } catch { /* close event handles reconnect */ }
+        }
+      }, 6500);
+      authTimeoutTimer.unref?.();
     });
     socket.on('message', handleMessage);
     socket.on('error', error => {
-      lastError = String(error && error.message || 'websocket_error').slice(0, 120);
+      lastError = safeDiagnosticText(error && error.message || 'websocket_error');
+      logDiagnostic('transport_error', { error: lastError });
     });
     socket.on('close', (code, reason) => {
       connected = false;
       authenticated = false;
       socket = null;
+      if (authTimeoutTimer) { clearTimeout(authTimeoutTimer); authTimeoutTimer = null; }
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-      lastError = code === 1000 ? null : 'websocket_closed_' + code + (reason ? '_' + reason.toString().slice(0, 40) : '');
+      lastCloseCode = Number(code);
+      const closeReason = safeDiagnosticText(reason ? reason.toString() : '');
+      if (code !== 1000 && !lastError) lastError = 'websocket_closed_' + code;
+      if (code === 1000 && closeReason === 'idle timeout') lastError = 'idle_timeout';
+      logDiagnostic('transport_closed', { code: Number(code), reason: closeReason, lastError });
       scheduleReconnect();
     });
-    if (pingTimer) clearInterval(pingTimer);
-    pingTimer = setInterval(() => safeSend({ op: 'ping' }), 45000);
-    pingTimer.unref?.();
   } catch (error) {
     socket = null;
     connected = false;
     authenticated = false;
-    lastError = String(error && error.message || 'websocket_start_failed').slice(0, 120);
+    lastError = safeDiagnosticText(error && error.message || 'websocket_start_failed');
+    logDiagnostic('connect_exception', { error: lastError });
     scheduleReconnect();
   }
 }
 function startIndependentSource() {
   if (started) return getIndependentSourceStatus();
   started = true;
-  if (process.env.SIFTINGIO_API_KEY) connect();
-  else lastError = 'SIFTINGIO_API_KEY is not configured';
+  if (process.env.SIFTINGIO_API_KEY) {
+    logDiagnostic('enabled', { selectedPair, subscriptionLimit: MAX_SUBSCRIPTIONS });
+    connect();
+  } else {
+    lastError = 'SIFTINGIO_API_KEY is not configured';
+    logDiagnostic('not_configured');
+  }
   return getIndependentSourceStatus();
 }
 
@@ -307,5 +419,6 @@ module.exports = {
   normaliseSiftingQuote,
   normaliseSiftingBars,
   aggregateHourlyBarsTo4H,
+  handleMessage,
   constants: { PROVIDER, MAX_SUBSCRIPTIONS, MAX_TICK_AGE_MS, MAX_PRICE_DEVIATION_PCT }
 };
