@@ -575,7 +575,7 @@ body{color:#fff!important}
     <div><div class="charttitle"><span id="chartPair">EUR/USD</span> <span class="mutedtext">·</span> <span id="chartTf">15M</span> Chart</div><div class="chartmeta">Candles · price structure · support/resistance · volume where available</div></div>
     <div class="charttools"><span class="tool">CANDLES</span><span class="tool">EMA</span><span class="tool">RSI</span><span class="tool">MACD</span></div>
    </div>
-   <div class="chartarea"><div class="chartempty" id="chartEmpty"><div class="charticon">⌁</div><strong>WAITING FOR FRESH PRICE FEED</strong><p>Real provider candles will render here after a fresh quote and completed candles are verified. No sample prices are shown.</p></div><div id="candleChart" class="candle-chart" hidden></div></div>
+   <div class="chartarea"><div class="chartempty" id="chartEmpty"><div class="charticon">⌁</div><strong>WAITING FOR FRESH PRICE FEED</strong><p>Candles appear only after the API returns fresh quotes and validated closed bars. No sample prices are shown.</p></div><div id="candleChart" class="candle-chart" hidden></div></div>
    <div class="chartfoot"><span>SOURCE: BIQUOTE · INDICATIVE</span><span>LAST CLOSED BAR: —</span><span>TIMEZONE: UTC</span></div>
   </article>
   <article class="card forecast" id="forecast">
@@ -1834,13 +1834,13 @@ body{color:#fff!important}
  function renderIndependentSource(data){
   const quote=data?.quote||{},source=data?.source||{};
   let label=quote.meta?.freshness==='FRESH'?'LIVE · SIFTINGIO':(quote.status||source.status||'WAIT');
-  if(!source.configured)label='FREE API KEY REQUIRED';
+  if(!source.configured)label='SIFTINGIO KEY NOT CONFIGURED';
   setNodeText('independentSourceStatus',label);
   const detail=quote.quote
    ?'Bid '+fmt(quote.quote.bid,pairNow())+' · Ask '+fmt(quote.quote.ask,pairNow())+' · Age '+(hasNumber(quote.meta?.ageMs)?Math.round(Number(quote.meta.ageMs)/1000)+'s':'—')
    :('Status '+String(source.status||quote.status||'WAIT')+' · Selected '+pairNow());
   const statusNode=$('#independentSourceStatus');
-  if(statusNode)statusNode.title=detail;
+  if(statusNode)statusNode.title=detail+' · '+(source.authenticated?'AUTHENTICATED':source.connected?'TRANSPORT OPEN · AUTH WAIT':'TRANSPORT OFFLINE')+(source.lastError?' · Error '+String(source.lastError):'');
  }
  
 
