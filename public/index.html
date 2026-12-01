@@ -1205,7 +1205,10 @@ body{color:#fff!important}
    if(!candleFresh)blockers.push('closed candles stale');
    if(!mtf||!mtf.allFresh||!mtf.sides.every(v=>v===mtf.sides[0])||!['BULLISH','BEARISH'].includes(mtf.sides[0]))blockers.push('5-timeframe confirmation missing');
    if(!['BULLISH','BEARISH'].includes(price)||technical!==price)blockers.push('price-action / technical agreement missing');
-   blockers.push('independent executable live-price source absent');
+   const independent=latestShadowEngine&&latestShadowEngine.pair===pair&&latestShadowEngine.live
+    ?latestShadowEngine.live.independentSource:null;
+   if(!independent||!independent.quoteFresh)blockers.push('independent Biquote / SiftingIO live-price corroboration unavailable');
+   else if(!independent.priceAligned)blockers.push('Biquote / SiftingIO prices diverge beyond the 0.05% verification limit');
    blockers.push('verified fundamental directional vote absent');
    blockers.push('normal-spread benchmark and order-book liquidity absent');
    if(eventRisk.state!=='CLEAR')blockers.push('event-risk clearance not verified');
@@ -2054,15 +2057,54 @@ function renderDirectionalSentiment(sentiment,pair){
   });
 }
 
+function renderForecastBias(data){
+  const live=data.live||{},sentiment=live.directionalSentiment||{};
+  const strictDirection=['BULLISH','BEARISH'].includes(live.shadowDirection)?live.shadowDirection:null;
+  const voteDirection=['BULLISH','BEARISH'].includes(sentiment.direction)?sentiment.direction:null;
+  const bias=strictDirection||voteDirection||'WAIT';
+  const aligned=Boolean(live.fiveTimeframeAligned&&strictDirection);
+  const headline=$('#forecast > .wait');
+  if(headline)headline.textContent=bias;
+  const timeframeVotes=Array.isArray(sentiment.timeframes)?sentiment.timeframes:[];
+  const timeframeBiasCount=timeframeVotes.filter(item=>item&&item.direction===bias).length;
+  const agreement=$('#forecast > .forecastgrid');
+  const cells=agreement?agreement.querySelectorAll('.forecastcell b'):[];
+  if(cells.length>=6){
+   cells[0].textContent='NOT CALIBRATED';
+   cells[1].textContent=bias==='WAIT'?'MIXED · WAIT':(strictDirection?'5/5 TF ALIGNED':bias+' BIAS · '+timeframeBiasCount+'/5 TF');
+   cells[2].textContent='NOT GENERATED';
+   cells[3].textContent='NOT GENERATED';
+   cells[4].textContent='NOT GENERATED';
+   cells[5].textContent='NOT GENERATED';
+  }
+  const description=$('#forecast > .forecastdesc');
+  if(description){
+   const coverage=Number.isFinite(Number(sentiment.coveragePercent))?Number(sentiment.coveragePercent).toFixed(0)+'%':'0%';
+   const counts='Votes: '+String(sentiment.bullishCount||0)+' bullish / '+String(sentiment.bearishCount||0)+' bearish / '+String(sentiment.neutralCount||0)+' neutral ('+coverage+' coverage).';
+   const alignmentText=aligned?'All five strict timeframe checks agree.':strictDirection?'Strict timeframe checks are not aligned.':bias==='WAIT'?'Indicator votes do not form a qualified directional bias.':'Timeframe checks conflict; directional vote share is context only.';
+   description.textContent=(bias==='WAIT'?'No qualified directional bias. ':bias+' directional bias · SHADOW ONLY. ')+counts+' '+alignmentText+' Calibrated probability is not established; no entry, stop or targets are generated.';
+  }
+}
 function renderShadowEngine(data){
   latestShadowEngine=data;
+  renderForecastBias(data);
+  if(currentCandles&&currentCandlesPair===data.pair)renderSourceAgreement(currentCandles,data.pair,currentCandlesMeta);
   const live=data.live||{},research=data.research||{};
   const status=$('#shadowEngineStatus');
   if(status)status.textContent=live.quoteFresh&&live.allCandlesFresh?'DATA FRESH · SHADOW ONLY':'DATA STALE · WAIT';
   const candidate=$('#shadowCandidate');
-  if(candidate)candidate.textContent=(live.shadowDirection&&live.shadowDirection!=='WAIT'?'SHADOW '+live.shadowDirection:'WAIT')+' · NOT TRADE-ELIGIBLE';
+  const sentiment=live.directionalSentiment||{};
+  const voteBias=['BULLISH','BEARISH'].includes(sentiment.direction)?sentiment.direction:null;
+  const candidateText=live.shadowDirection&&live.shadowDirection!=='WAIT'
+    ?'SHADOW '+live.shadowDirection+' · STRICT 5-TF ALIGNMENT'
+    :voteBias?voteBias+' VOTE BIAS · TIMEFRAME CONFLICT · WAIT':'WAIT · MIXED DIRECTIONAL VOTES';
+  if(candidate)candidate.textContent=candidateText+' · NOT TRADE-ELIGIBLE';
   const tfNode=$('#shadowTimeframes');
-  if(tfNode)tfNode.textContent=(live.timeframes||[]).map(x=>x.timeframe+': '+x.direction+' ('+x.freshness+')').join('  |  ');
+  if(tfNode)tfNode.textContent=(live.timeframes||[]).map(x=>{
+   const m=x.metrics||{},bull=Number(m.bullishVotes)||0,bear=Number(m.bearishVotes)||0;
+   const neutral=Math.max(0,4-bull-bear),adx=hasNumber(m.adx14)?' · ADX '+Number(m.adx14).toFixed(1):'';
+   return x.timeframe+': '+x.direction+' ('+x.freshness+' · '+bull+'B/'+bear+'S/'+neutral+'N'+adx+')';
+  }).join('  |  ');
   renderDirectionalSentiment(live.directionalSentiment,data.pair);
   renderCftcPositioning(live.marketContext&&live.marketContext.cftcPositioning);
   renderFundamentalContext(live.marketContext&&live.marketContext.fundamentals);
