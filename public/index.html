@@ -1688,8 +1688,7 @@ body{color:#fff!important}
    note.textContent='';
    const b=document.createElement('b');b.textContent='TOP-DOWN STATUS: ';note.appendChild(b);
    note.appendChild(document.createTextNode(decision));
-   const modelCells=document.querySelectorAll('.forecastcell b');
-   if(modelCells.length>1)modelCells[1].textContent=allFresh&&quoteFresh&&['BULLISH','BEARISH'].includes(sides[0])&&new Set(sides).size===1?'5/5 TF · 1 SOURCE':'TF / QUOTE WAIT';
+   if(latestShadowEngine&&latestShadowEngine.pair===pair)renderForecastBias(latestShadowEngine);
   }
   if(currentCandles&&currentCandlesPair===pair)renderSourceAgreement(currentCandles,pair,currentCandlesMeta);
   if(latestShadowEngine&&latestShadowEngine.pair===pair)processShadowLedger(latestShadowEngine);
@@ -2087,8 +2086,8 @@ function renderForecastBias(data){
 }
 function renderShadowEngine(data){
   latestShadowEngine=data;
-  renderForecastBias(data);
   if(currentCandles&&currentCandlesPair===data.pair)renderSourceAgreement(currentCandles,data.pair,currentCandlesMeta);
+  renderForecastBias(data);
   const live=data.live||{},research=data.research||{};
   const status=$('#shadowEngineStatus');
   if(status)status.textContent=live.quoteFresh&&live.allCandlesFresh?'DATA FRESH · SHADOW ONLY':'DATA STALE · WAIT';
