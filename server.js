@@ -50,7 +50,6 @@ const GLOBAL_RISK_CACHE_MS = 6 * 60 * 60 * 1000;
 const NEWS_CACHE_MS = 5 * 60 * 1000;
 const OFFICIAL_CENTRAL_BANK_NEWS_CACHE_MS = CENTRAL_BANK_NEWS_CACHE_MS;
 const CALENDAR_CACHE_MS = 15 * 60 * 1000;
-const SHADOW_CACHE_MS = 60 * 1000;
 const RESEARCH_CANDLE_CACHE_MS = 6 * 60 * 60 * 1000;
 const SIFTING_REST_MIN_INTERVAL_MS = 1250;
 const SIFTING_REST_MAX_RETRIES = 1;
@@ -82,7 +81,6 @@ let newsCache = null;
 let officialCentralBankNewsCache = null;
 let officialCentralBankNewsInflight = null;
 let calendarCache = null;
-const shadowEngineCache = new Map();
 const quoteCache = new Map();
 const candleCache = new Map();
 const requestWindows = new Map();
@@ -939,9 +937,8 @@ async function getCftcPositioning() {
 }
 
 async function getShadowEngine(pair,timeframe) {
-  const key=pair+'|'+timeframe, cached=shadowEngineCache.get(key);
-  if(cached && Date.now()-cached.at<SHADOW_CACHE_MS) return {...cached.value,cache:'HIT'};
-
+  // Rotate the selected live-source subscription before reading any live quote state.
+  // Do not cache the whole response: it contains time-sensitive quotes and subscription status.
   selectIndependentPair(pair);
   const cftcPromise = getCftcPositioning().then(value => value.pairs[pair] || null)
     .catch(error => ({ pair, status: 'UNAVAILABLE', direction: 'MIXED', reason: safeError(error) }));
@@ -1051,7 +1048,6 @@ async function getShadowEngine(pair,timeframe) {
     fetchedAt:new Date().toISOString(),
     cache:'MISS'
   };
-  shadowEngineCache.set(key,{at:Date.now(),value:result});
   return result;
 }
 
