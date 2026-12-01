@@ -35,7 +35,7 @@ function safeDiagnosticText(value) {
   let text = String(value == null ? '' : value).slice(0, 160);
   const key = String(process.env.SIFTINGIO_API_KEY || '');
   if (key) text = text.split(key).join('[redacted]');
-  return text.replace(/([?&]key=)[^&\\s]+/gi, '$1[redacted]');
+  return text.replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]');
 }
 function logDiagnostic(event, details = {}) {
   if (process.env.NODE_ENV === 'test') return;
@@ -419,6 +419,5 @@ module.exports = {
   normaliseSiftingQuote,
   normaliseSiftingBars,
   aggregateHourlyBarsTo4H,
-  handleMessage,
   constants: { PROVIDER, MAX_SUBSCRIPTIONS, MAX_TICK_AGE_MS, MAX_PRICE_DEVIATION_PCT }
 };
